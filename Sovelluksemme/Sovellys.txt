@@ -1,0 +1,636 @@
+<!DOCTYPE html>
+<html lang="fi">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>BetterLearn - Opettajan Hallinta</title>
+    
+    <script>
+        window.tailwind = {
+            theme: {
+                extend: {
+                    fontFamily: {
+                        sans: ['Baloo 2', 'sans-serif'],
+                    },
+                },
+            },
+        };
+    </script>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link href="https://fonts.googleapis.com/css2?family=Baloo+2:wght@400;500;600;700&display=swap" rel="stylesheet">
+    
+    <!-- Firebase SDKt -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { 
+            getAuth, 
+            signInAnonymously, 
+            signInWithCustomToken, 
+            onAuthStateChanged 
+        } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { 
+            getFirestore, 
+            doc, 
+            setDoc, 
+            getDoc, 
+            onSnapshot, 
+            collection, 
+            updateDoc, 
+            serverTimestamp,
+            getDocs 
+        } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        
+        // --- Sovelluksen vakiot ---
+        const REASON_TYPES = {
+            FAST: { id: 'fast', text: 'Liian nopea' },
+            HARD: { id: 'hard', text: 'Liian vaikea' },
+            UNCLEAR: { id: 'unclear', text: 'Epäselvä selitys' },
+            EXAMPLE: { id: 'example', text: 'Haluan konkreettisen esimerkin' } 
+        };
+
+        // --- Firebase-alustus ---
+        let db, auth, currentUserId, currentSessionId, currentAdminKey;
+        let firestoreListener = null; // Kuuntelijan poistofunktio
+        let plannedTopics = []; 
+
+        const firebaseConfig = typeof __firebase_config !== 'undefined' 
+            ? JSON.parse(__firebase_config) 
+            : { apiKey: "FAKE_API_KEY", authDomain: "betterlearn.firebaseapp.com", projectId: "betterlearn", messagingSenderId: "1034158079308", appId: "1:1034158079308:web:3bb48819c43cae4b8fa3e9" };
+        
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-betterlearn-app';
+
+        try {
+            const app = initializeApp(firebaseConfig);
+            db = getFirestore(app);
+            auth = getAuth(app);
+        } catch (e) {
+            console.error("Firebase-alustus epäonnistui:", e);
+            renderError("Sovelluksen lataus epäonnistui.");
+        }
+        
+        // --- Pää-reititin ---
+        async function handleRouting() {
+            if (firestoreListener) { firestoreListener(); firestoreListener = null; }
+            const hash = window.location.hash;
+
+            if (hash.startsWith('#/admin/')) {
+                const parts = hash.split('/');
+                currentSessionId = parts[2];
+                currentAdminKey = parts[3];
+                if (!currentSessionId || !currentAdminKey) {
+                    renderError("Virheellinen osoite", "Opettajan osoite on puutteellinen.");
+                    return;
+                }
+                await renderTeacherDashboard(currentSessionId, currentAdminKey);
+            } else if (hash.startsWith('#/summary/')) {
+                 const parts = hash.split('/');
+                 currentSessionId = parts[2];
+                 await renderSessionSummary(currentSessionId);
+            } else {
+                renderHome(); // Oletus: etusivu
+            }
+        }
+
+        // --- UI Apu/Yleisfunktiot ---
+        function renderApp(html) { document.getElementById('app-container').innerHTML = html; }
+        function renderLoading(message = "Ladataan...") {
+            renderApp(`
+                <div class="flex justify-center items-center h-screen"><div class="text-center">
+                    <div class="w-12 h-12 border-4 border-cyan-500 border-dashed rounded-full animate-spin mx-auto"></div>
+                    <p class="mt-4 text-xl text-gray-600">${message}</p>
+                </div></div>`);
+        }
+        function renderError(title, message = "Yritä ladata sivu uudelleen.") {
+            renderApp(`
+                <div class="flex justify-center items-center h-screen p-8"><div class="text-center bg-white p-12 rounded-3xl shadow-2xl max-w-lg">
+                    <h2 class="text-4xl font-bold text-red-600 mb-4">${title}</h2>
+                    <p class="text-xl text-gray-700 mb-8">${message}</p>
+                    <a href="#" class="px-8 py-3 bg-cyan-600 text-white text-lg font-semibold rounded-xl hover:bg-cyan-700 transition-all duration-300">Palaa etusivulle</a>
+                </div></div>`);
+        }
+        function generateRandomId(length) {
+            const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+            let result = '';
+            for (let i = 0; i < length; i++) { result += chars.charAt(Math.floor(Math.random() * chars.length)); }
+            return result;
+        }
+
+        // --- 1. Koti-näkymä (Suunnittelulomake) ---
+        function renderHome() {
+            // **KORJAUS:** Määritellään apufunktiot ensin funktiodeklaraatioina
+            function addTopicToList() {
+                const input = document.getElementById('new-topic-input');
+                const topicName = input.value.trim();
+                if (topicName.length > 0) {
+                    plannedTopics.push(topicName);
+                    input.value = ''; 
+                    renderTopicList();
+                }
+                input.focus();
+            }
+
+            function removeTopicFromList(index) {
+                plannedTopics.splice(index, 1);
+                renderTopicList();
+            }
+
+            function renderTopicList() {
+                const container = document.getElementById('topic-list-container');
+                if (!container) return;
+                let html = '';
+                plannedTopics.forEach((topicName, index) => {
+                    html += `<div class="flex justify-between items-center bg-gray-100 p-3 rounded-lg animate-fade-in"><span class="text-lg text-gray-800 break-all">${topicName}</span><button data-index="${index}" class="text-red-500 hover:text-red-700 flex-shrink-0 ml-2"><svg xmlns="http://www.w3.org/2000/svg" class="h-6 w-6" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12" /></svg></button></div>`;
+                });
+                container.innerHTML = html;
+            }
+
+            renderApp(`
+                <div class="min-h-screen flex flex-col justify-center items-center bg-gray-50 p-6">
+                    <div class="w-full max-w-lg p-10 bg-white shadow-2xl rounded-3xl">
+                        <div class="text-center mb-10"><h1 class="text-5xl font-bold text-cyan-600">BetterLearn</h1><p class="text-xl text-gray-500 mt-2">Reaaliaikainen palaute oppitunneille.</p></div>
+                        <div id="planned-form" class="mt-2">
+                            <h3 class="text-2xl font-semibold text-gray-700 mb-5 text-center">Suunnittele tunti</h3>
+                            <div class="mb-4">
+                                <label for="session-name" class="block text-md font-medium text-gray-600 mb-2">Tunnin nimi (vapaaehtoinen)</label>
+                                <input type="text" id="session-name" placeholder="Esim. Derivaatan perusteet" class="w-full px-5 py-3 border border-gray-300 rounded-xl focus:ring-cyan-500 focus:border-cyan-500 text-lg">
+                            </div>
+                            <div class="mb-6">
+                                <label class="block text-md font-medium text-gray-600 mb-2">Tunnin aiheet</label>
+                                <div id="topic-list-container" class="space-y-2 mb-3"></div>
+                                <div class="flex gap-2">
+                                    <input type="text" id="new-topic-input" placeholder="Kirjoita aihe ja paina +" class="w-full px-5 py-3 border border-gray-300 rounded-xl focus:ring-cyan-500 focus:border-cyan-500 text-lg">
+                                    <button id="add-topic-btn" class="flex-shrink-0 p-4 bg-cyan-500 text-white rounded-xl hover:bg-cyan-600 transition-all duration-300 ease-in-out transform hover:scale-105">
+                                        <svg xmlns="http://www.w3.org/2000/svg" class="h-6 w-6" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4v16m8-8H4" /></svg>
+                                    </button>
+                                </div>
+                                <p id="topic-error" class="text-red-500 mt-2 text-sm hidden">Lisää vähintään yksi aihe aloittaaksesi.</p>
+                            </div>
+                            <button id="start-planned" class="w-full text-center px-6 py-4 bg-cyan-500 text-white text-2xl font-semibold rounded-2xl shadow-md hover:bg-cyan-600 focus:outline-none focus:ring-4 focus:ring-cyan-300 focus:ring-opacity-75 transition-all duration-300 ease-in-out transform hover:scale-105 hover:shadow-lg">
+                                Aloita suunniteltu tunti
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            `);
+
+            // --- Tapahtumankäsittelijät ---
+            plannedTopics = []; 
+            renderTopicList(); // Nyt turvallista kutsua
+            
+            document.getElementById('start-planned').onclick = () => {
+                const name = document.getElementById('session-name').value;
+                const errorEl = document.getElementById('topic-error');
+
+                if (plannedTopics.length === 0) {
+                    errorEl.classList.remove('hidden');
+                    document.getElementById('new-topic-input').focus();
+                    return;
+                }
+                errorEl.classList.add('hidden');
+                createSession(true, { name, topics: plannedTopics });
+            };
+
+            document.getElementById('add-topic-btn').onclick = addTopicToList;
+            document.getElementById('new-topic-input').onkeypress = (e) => {
+                if (e.key === 'Enter') { e.preventDefault(); addTopicToList(); }
+            };
+            document.getElementById('topic-list-container').onclick = (e) => {
+                const button = e.target.closest('button');
+                if (button && button.dataset.index) { removeTopicFromList(parseInt(button.dataset.index)); }
+            };
+        }
+
+        // --- 2. Opettajan näkymä (Dashboard) ---
+        async function renderTeacherDashboard(sessionId, adminKey) {
+            renderLoading("Ladataan opettajan näkymää...");
+            
+            const sessionRef = doc(db, "artifacts", appId, "public", "data", "sessions", sessionId);
+            const sessionDoc = await getDoc(sessionRef);
+
+            if (!sessionDoc.exists() || sessionDoc.data().adminKey !== adminKey || sessionDoc.data().status === 'archived') {
+                renderError("Pääsy evätty tai sessio lopetettu."); return;
+            }
+            const sessionData = sessionDoc.data();
+
+            renderApp(`
+                <div class="min-h-screen bg-gray-100">
+                    <header class="bg-white shadow-md"><div class="max-w-md mx-auto p-4 flex justify-between items-center">
+                         <a href="#" class="text-cyan-600 text-sm font-semibold hover:text-cyan-700">← Etusivu</a>
+                        <h1 class="text-3xl font-bold text-cyan-600">${sessionData.name || 'BetterLearn'}</h1>
+                        <div class="w-16"></div> 
+                    </div></header>
+
+                    <nav class="bg-white shadow-sm sticky top-0 z-10"><div class="max-w-md mx-auto flex">
+                        <button id="tab-btn-results" onclick="window.switchTab('results')" class="flex-1 py-4 px-2 text-center text-lg font-semibold text-cyan-600 border-b-4 border-cyan-600">Tulokset</button>
+                        <button id="tab-btn-manage" onclick="window.switchTab('manage')" class="flex-1 py-4 px-2 text-center text-lg font-semibold text-gray-500 border-b-4 border-transparent hover:text-cyan-500">Hallinta</button>
+                    </div></nav>
+
+                    <main class="max-w-md mx-auto p-4">
+                        
+                        <div id="results-tab-content">
+                            <div class="bg-white p-6 rounded-3xl shadow-lg">
+                                <h2 id="current-topic-title" class="text-3xl font-bold text-gray-800 mb-2 text-center">...</h2>
+                                <p class="text-lg text-gray-500 mb-6 text-center">Reaaliaikaiset tulokset</p>
+                                <div class="mb-8">
+                                    <div class="flex justify-between text-lg font-semibold mb-2">
+                                        <span class="text-cyan-600">Ymmärtää (<span id="count-understand">0</span>)</span>
+                                        <span class="text-gray-500">Ei ymmärrä (<span id="count-not-understand">0</span>)</span>
+                                    </div>
+                                    <div class="w-full h-8 bg-gray-200 rounded-full flex overflow-hidden shadow-inner">
+                                        <div id="bar-understand" class="bg-cyan-500 h-full transition-all duration-500 ease-out" style="width: 50%;"></div>
+                                        <div id="bar-not-understand" class="bg-gray-400 h-full transition-all duration-500 ease-out" style="width: 50%;"></div>
+                                    </div>
+                                    <div class="text-center text-md text-gray-600 mt-3">Vastaajia yhteensä: <span id="total-responses" class="font-bold">0</span></div>
+                                </div>
+
+                                <div id="reason-visualization">
+                                    <h3 class="text-2xl font-semibold text-gray-700 mb-4">Syyt "Ei ymmärrä" -vastauksiin:</h3>
+                                    <div id="no-reasons-message" class="text-gray-500 text-lg" style="display: none;">Ei vielä syitä ilmoitettu.</div>
+                                    <div class="space-y-3">
+                                        ${Object.keys(REASON_TYPES).map(key => `
+                                            <div id="reason-${REASON_TYPES[key].id}-wrapper" class="items-center" style="display: none;">
+                                                <span class="text-lg text-gray-600">${REASON_TYPES[key].text}</span>
+                                                <div class="flex items-center mt-1">
+                                                    <div class="flex-1 bg-gray-200 rounded-full h-6 shadow-inner">
+                                                        <div id="reason-bar-${REASON_TYPES[key].id}" class="bg-cyan-300 h-6 rounded-full text-right pr-2 text-sm font-semibold text-cyan-800 transition-all duration-500 ease-out" style="width: 0%;"></div>
+                                                    </div>
+                                                    <span id="reason-count-${REASON_TYPES[key].id}" class="ml-3 w-6 text-right font-semibold text-lg text-gray-700">0</span>
+                                                </div>
+                                            </div>
+                                        `).join('')}
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div id="manage-tab-content" class="hidden space-y-6">
+                            <div class="bg-white p-6 rounded-3xl shadow-lg">
+                                <h2 class="text-2xl font-bold text-gray-800 mb-4">Jaa sessio</h2>
+                                <button id="copy-link-btn" onclick="window.copyJoinLink('${sessionId}')" class="w-full text-center px-6 py-4 bg-cyan-600 text-white text-xl font-semibold rounded-2xl shadow-lg hover:bg-cyan-700 transition-all duration-300 ease-in-out transform hover:scale-105">Kopioi liittymislinkki</button>
+                                <p class="text-center text-sm text-gray-500 mt-3">Linkki ohjaa opiskelijat ${window.location.origin}${window.location.pathname.replace('betterlearn_teacher.html', 'betterlearn_student.html') || '/betterlearn_student.html'} tiedostoon.</p>
+                            </div>
+
+                            <div class="bg-white p-6 rounded-3xl shadow-lg">
+                                <h2 class="text-2xl font-bold text-gray-800 mb-4">Aiheet ja Navigointi</h2>
+                                <div id="topic-navigation" class="space-y-3"></div>
+                            </div>
+
+                            <div class="bg-white p-6 rounded-3xl shadow-lg">
+                                <h2 class="text-2xl font-bold text-gray-800 mb-4">Lopeta sessio</h2>
+                                <button onclick="window.endSession('${sessionId}')" class="w-full text-center px-6 py-4 bg-red-600 text-white text-xl font-semibold rounded-2xl shadow-lg hover:bg-red-700 transition-all duration-300 ease-in-out transform hover:scale-105">Lopeta sessio</button>
+                                <p class="text-center text-sm text-gray-500 mt-3">Tarkista yhteenveto ennen arkistointia.</p>
+                            </div>
+                        </div>
+                    </main>
+                </div>
+            `);
+            
+            listenToSessionData(sessionId);
+        }
+
+        // --- Yhteenvetoraportti (Summary) ---
+        async function renderSessionSummary(sessionId) {
+            renderLoading("Lasketaan yhteenvetoa aiheista...");
+            const sessionRef = doc(db, "artifacts", appId, "public", "data", "sessions", sessionId);
+            const responsesCol = collection(db, "artifacts", appId, "public", "data", "sessions", sessionId, "responses");
+
+            try {
+                const [sessionDoc, responsesSnapshot] = await Promise.all([ getDoc(sessionRef), getDocs(responsesCol) ]);
+                if (!sessionDoc.exists()) { renderError("Virhe", "Sessiodataa ei löydy."); return; }
+                const sessionData = sessionDoc.data();
+                const allTopics = sessionData.topics || [];
+
+                const topicMetrics = allTopics.map(topic => ({
+                    name: topic.name, understand: 0, notUnderstand: 0, totalUnique: new Set(),
+                    reasonCounts: { fast: 0, hard: 0, unclear: 0, example: 0, total: 0 } 
+                }));
+
+                responsesSnapshot.forEach(doc => {
+                    const response = doc.data();
+                    const index = response.topicIndex;
+                    if (index >= 0 && index < topicMetrics.length) {
+                        const metric = topicMetrics[index];
+                        metric.totalUnique.add(response.userId);
+                        if (response.vote === 'understand') { metric.understand++; } 
+                        else if (response.vote === 'notUnderstand') {
+                            metric.notUnderstand++;
+                            if (response.reason && metric.reasonCounts.hasOwnProperty(response.reason)) {
+                                metric.reasonCounts[response.reason]++;
+                                metric.reasonCounts.total++;
+                            }
+                        }
+                    }
+                });
+
+                const totalUniqueOverall = new Set();
+                let overallUnderstand = 0;
+                let overallNotUnderstand = 0;
+                
+                topicMetrics.forEach(m => {
+                    m.totalUnique.forEach(userId => totalUniqueOverall.add(userId));
+                    overallUnderstand += m.understand;
+                    overallNotUnderstand += m.notUnderstand;
+                });
+                
+                const uniqueParticipantsCount = totalUniqueOverall.size;
+                let topicSummaryHtml = '';
+
+                topicMetrics.forEach(metric => {
+                    const uniqueParticipantsTopic = metric.totalUnique.size;
+                    const understandPct = uniqueParticipantsTopic === 0 ? 0 : ((metric.understand / uniqueParticipantsTopic) * 100).toFixed(0);
+                    const notUnderstandPct = uniqueParticipantsTopic === 0 ? 0 : ((metric.notUnderstand / uniqueParticipantsTopic) * 100).toFixed(0);
+                    
+                    let topReason = 'Ei ilmoitettu';
+                    let maxCount = 0;
+                    let totalReasons = metric.reasonCounts.total;
+                    
+                    if (totalReasons > 0) {
+                        Object.keys(REASON_TYPES).forEach(key => {
+                            const reasonId = REASON_TYPES[key].id;
+                            if (metric.reasonCounts[reasonId] && metric.reasonCounts[reasonId] > maxCount) {
+                                maxCount = metric.reasonCounts[reasonId];
+                                topReason = REASON_TYPES[key].text;
+                            }
+                        });
+                    }
+
+                    let difficultyColor = 'bg-green-100 text-green-700';
+                    let difficultyLabel = 'HELPPO';
+                    if (notUnderstandPct > 40) { difficultyColor = 'bg-red-100 text-red-700'; difficultyLabel = 'HAASTAVA'; } 
+                    else if (notUnderstandPct > 15) { difficultyColor = 'bg-yellow-100 text-yellow-700'; difficultyLabel = 'KESKITASO'; }
+                    
+                    topicSummaryHtml += `
+                        <div class="bg-white p-6 rounded-2xl shadow-md border-t-4 ${notUnderstandPct > 40 ? 'border-red-500' : (notUnderstandPct > 15 ? 'border-yellow-500' : 'border-green-500')}">
+                            <h3 class="text-xl font-bold text-gray-800 mb-2">${metric.name}</h3>
+                            <p class="text-sm font-semibold mb-3 ${difficultyColor} inline-block px-3 py-1 rounded-full">${difficultyLabel} (${notUnderstandPct} % Ei ymmärrä)</p>
+                            
+                            <div class="grid grid-cols-2 gap-4 text-sm">
+                                <div class="p-3 bg-gray-50 rounded-lg"><p class="text-gray-500">Osaaminen (Ymmärrän)</p><p class="text-2xl font-bold text-cyan-600">${understandPct}%</p></div>
+                                <div class="p-3 bg-gray-50 rounded-lg"><p class="text-gray-500">Uniikkeja vastaajia</p><p class="text-2xl font-bold text-gray-800">${uniqueParticipantsTopic}</p></div>
+                                <div class="col-span-2 p-3 bg-gray-50 rounded-lg">
+                                     <p class="text-gray-500">Yleisin syy (En ymmärrä)</p>
+                                     <p class="text-lg font-bold text-gray-800">${topReason} (${maxCount} kpl)</p>
+                                </div>
+                            </div>
+                        </div>
+                    `;
+                });
+                
+                const overallTotalVotes = overallUnderstand + overallNotUnderstand;
+                const overallUnderstandPct = overallTotalVotes === 0 ? 0 : ((overallUnderstand / overallTotalVotes) * 100).toFixed(0);
+                const overallNotUnderstandPct = overallTotalVotes === 0 ? 0 : 100 - overallUnderstandPct;
+
+                renderApp(`
+                    <div class="min-h-screen bg-gray-100 p-6">
+                        <div class="w-full max-w-2xl mx-auto">
+                            <h1 class="text-4xl font-bold text-cyan-600 mb-6 text-center">Tunnin Yhteenveto</h1>
+                            <div class="bg-white p-8 rounded-3xl shadow-2xl mb-8">
+                                <h2 class="text-2xl font-bold text-gray-800 mb-4 border-b pb-3">Kokonaispalaute</h2>
+                                <div class="grid grid-cols-2 gap-4 text-center">
+                                    <div class="p-4 bg-cyan-50 rounded-xl"><p class="text-sm text-cyan-700 font-medium">Uniikkeja Osallistujia</p><p class="text-4xl font-bold text-gray-800">${uniqueParticipantsCount}</p></div>
+                                    <div class="p-4 ${overallNotUnderstandPct > 15 ? 'bg-red-50' : 'bg-green-50'} rounded-xl"><p class="text-sm text-gray-700 font-medium">Kokonaisymmärrys</p><p class="text-4xl font-bold text-gray-800">${overallUnderstandPct}%</p></div>
+                                    <div class="col-span-2 mt-4"><p class="text-lg text-gray-700 font-semibold">Tunnistettiin ${topicMetrics.filter(m => {
+                                        const pct = m.totalUnique.size === 0 ? 0 : ((m.notUnderstand / m.totalUnique.size) * 100);
+                                        return pct > 40;
+                                    }).length} haastavaa aihetta. Tarkista ne alta.</p></div>
+                                </div>
+                            </div>
+
+                            <h2 class="text-3xl font-bold text-gray-800 mt-10 mb-5 text-center">Aihekohtainen Analyysi</h2>
+                            <div class="space-y-6">${topicSummaryHtml}</div>
+
+                            <div class="mt-10 pt-6 border-t border-gray-300">
+                                <button id="finalize-session" 
+                                    data-session-id="${sessionId}"
+                                    onclick="window.finalizeSession('${sessionId}', '${sessionData.adminKey}')"
+                                    class="w-full text-center px-6 py-4 bg-red-600 text-white text-xl font-semibold rounded-2xl shadow-lg hover:bg-red-700 transition-all duration-300 ease-in-out transform hover:scale-105">Lopeta ja arkistoi sessio</button>
+                            </div>
+                        </div>
+                    </div>
+                `);
+
+            } catch (e) {
+                console.error("Yhteenvedon luonti epäonnistui:", e);
+                renderError("Yhteenvedon virhe", "Yhteenvedon luonnissa tapahtui virhe. Tarkista konsoli.");
+            }
+        }
+        window.renderSessionSummary = renderSessionSummary;
+
+        // --- Firebase Session Management ---
+        window.finalizeSession = async (sessionId, adminKey) => {
+            renderLoading("Lopetetaan ja arkistoidaan sessiota...");
+            try {
+                const sessionRef = doc(db, "artifacts", appId, "public", "data", "sessions", sessionId);
+                await updateDoc(sessionRef, { status: 'archived', adminKey: adminKey });
+                window.location.hash = '';
+            } catch (e) { renderError("Session lopettaminen epäonnistui."); }
+        };
+
+        window.endSession = async (sessionId) => {
+            // Luo ensin tilapäinen hash, jotta sivu päivittyy yhteenvetonäkymään
+            window.location.hash = `#/summary/${sessionId}`;
+        };
+        
+        async function createSession(isPlanned, formData = {}) {
+            renderLoading("Luodaan sessiota...");
+            const sessionId = generateRandomId(8);
+            const adminKey = generateRandomId(16);
+            
+            const sessionData = {
+                sessionId: sessionId, adminKey: adminKey, status: 'active', isPlanned: isPlanned, currentTopicIndex: 0, topics: [], name: 'BetterLearn', createdAt: serverTimestamp()
+            };
+
+            const sessionRef = doc(db, "artifacts", appId, "public", "data", "sessions", sessionId);
+            try {
+                sessionData.name = formData.name || 'Suunniteltu tunti';
+                sessionData.topics = formData.topics.map(name => ({ name }));
+                await setDoc(sessionRef, sessionData);
+                window.location.hash = `#/admin/${sessionId}/${adminKey}`;
+            } catch (e) { renderError("Session luonti epäonnistui", "Tietokantaan ei saatu yhteyttä."); }
+        }
+
+        // --- UI/Data Handlers ---
+        window.switchTab = (tabName) => {
+            const resultsTab = document.getElementById('results-tab-content');
+            const manageTab = document.getElementById('manage-tab-content');
+            const resultsBtn = document.getElementById('tab-btn-results');
+            const manageBtn = document.getElementById('tab-btn-manage');
+
+            if (!resultsTab || !manageTab || !resultsBtn || !manageBtn) return;
+            resultsTab.classList.toggle('hidden', tabName !== 'results');
+            manageTab.classList.toggle('hidden', tabName !== 'manage');
+
+            [resultsBtn, manageBtn].forEach(btn => {
+                const isCurrent = (btn.id === `tab-btn-${tabName}`);
+                btn.classList.toggle('text-cyan-600', isCurrent);
+                btn.classList.toggle('border-cyan-600', isCurrent);
+                btn.classList.toggle('text-gray-500', !isCurrent);
+                btn.classList.toggle('border-transparent', !isCurrent);
+            });
+        };
+
+        window.copyJoinLink = (sessionId) => {
+            // Opiskelijanäkymän tiedostonimi on 'betterlearn_student.html'
+            const studentFilePath = window.location.pathname.replace('betterlearn_teacher.html', 'betterlearn_student.html') || '/betterlearn_student.html';
+            const joinUrl = `${window.location.origin}${studentFilePath}#/join/${sessionId}`;
+            
+            const textarea = document.createElement('textarea');
+            textarea.value = joinUrl;
+            textarea.setAttribute('readonly', '');
+            textarea.style.position = 'absolute'; textarea.style.left = '-9999px';
+            document.body.appendChild(textarea);
+            
+            textarea.select();
+            
+            try {
+                document.execCommand('copy');
+                const copyBtn = document.getElementById('copy-link-btn');
+                if (copyBtn) {
+                    const originalText = 'Kopioi liittymislinkki';
+                    copyBtn.innerHTML = '✓ Linkki kopioitu!';
+                    copyBtn.classList.add('bg-green-500', 'hover:bg-green-600');
+                    copyBtn.classList.remove('bg-cyan-600', 'hover:bg-cyan-700');
+                    
+                    setTimeout(() => {
+                        copyBtn.innerHTML = originalText;
+                        copyBtn.classList.remove('bg-green-500', 'hover:bg-green-600');
+                        copyBtn.classList.add('bg-cyan-600', 'hover:bg-cyan-700');
+                    }, 2000);
+                }
+            } catch (err) { console.error('Linkin kopiointi epäonnistui:', err); }
+            document.body.removeChild(textarea);
+        };
+
+        function listenToSessionData(sessionId) {
+            if (firestoreListener) firestoreListener();
+
+            const responsesQuery = collection(db, "artifacts", appId, "public", "data", "sessions", sessionId, "responses");
+            const sessionRef = doc(db, "artifacts", appId, "public", "data", "sessions", sessionId);
+            let lastSessionData = null;
+
+            const sessionListener = onSnapshot(sessionRef, (sessionDoc) => {
+                if (sessionDoc.exists()) {
+                    lastSessionData = sessionDoc.data();
+                    if (lastSessionData.status === 'archived') { renderError("Sessio on lopetettu", "Tämä sessio suljettiin."); return; }
+                    updateTopicListUI(lastSessionData);
+                } else { renderError("Sessio katosi", "Sessiota ei enää löydy."); }
+            });
+
+            const responseListener = onSnapshot(responsesQuery, (responsesSnapshot) => {
+                if (!lastSessionData) return;
+                const currentTopicIndex = lastSessionData.currentTopicIndex;
+                let totalResponses = 0;
+                const voteCounts = { understand: 0, notUnderstand: 0 };
+                const reasonCounts = { fast: 0, hard: 0, unclear: 0, example: 0, total: 0 }; 
+                const uniqueResponders = new Set();
+                
+                responsesSnapshot.forEach(doc => {
+                    const response = doc.data();
+                    if (response.topicIndex === currentTopicIndex) {
+                        uniqueResponders.add(response.userId);
+                        if (response.vote === 'understand') { voteCounts.understand++; } 
+                        else if (response.vote === 'notUnderstand') {
+                            voteCounts.notUnderstand++;
+                            if (response.reason && reasonCounts.hasOwnProperty(response.reason)) {
+                                reasonCounts[response.reason]++;
+                                reasonCounts.total++;
+                            }
+                        }
+                    }
+                });
+                totalResponses = uniqueResponders.size;
+                updateDashboardUI(lastSessionData, totalResponses, voteCounts, reasonCounts);
+            });
+
+            firestoreListener = () => { responseListener(); sessionListener(); };
+        }
+
+        function updateTopicListUI(sessionData) {
+            const topicContainer = document.getElementById('topic-navigation');
+            const titleEl = document.getElementById('current-topic-title');
+            if (!topicContainer || !titleEl) return;
+            
+            topicContainer.innerHTML = ''; 
+            sessionData.topics.forEach((topic, index) => {
+                const isActive = (index === sessionData.currentTopicIndex);
+                const activeClasses = isActive ? 'bg-cyan-600 text-white shadow-lg scale-105' : 'bg-gray-100 text-gray-700 hover:bg-gray-200';
+                topicContainer.innerHTML += `<button onclick="window.setCurrentTopic(${index})" class="w-full text-left px-6 py-4 rounded-xl text-xl font-semibold transition-all duration-300 ease-in-out transform ${activeClasses}">${topic.name}</button>`;
+            });
+
+            if (sessionData.topics[sessionData.currentTopicIndex]) {
+                titleEl.textContent = sessionData.topics[sessionData.currentTopicIndex].name;
+            }
+        }
+        
+        function updateDashboardUI(sessionData, totalResponses, voteCounts, reasonCounts) {
+            updateTopicListUI(sessionData);
+            const totalVotes = voteCounts.understand + voteCounts.notUnderstand;
+            const understandPct = totalVotes === 0 ? 0 : (voteCounts.understand / totalVotes) * 100;
+            const notUnderstandPct = totalVotes === 0 ? 0 : 100 - understandPct;
+
+            document.getElementById('count-understand').textContent = voteCounts.understand;
+            document.getElementById('count-not-understand').textContent = voteCounts.notUnderstand;
+            document.getElementById('total-responses').textContent = totalResponses;
+            
+            document.getElementById('bar-understand').style.width = `${understandPct}%`;
+            document.getElementById('bar-not-understand').style.width = `${notUnderstandPct}%`;
+
+            const noReasonsMsg = document.getElementById('no-reasons-message');
+            if (noReasonsMsg) { noReasonsMsg.style.display = reasonCounts.total === 0 ? 'block' : 'none'; }
+
+            Object.keys(REASON_TYPES).forEach(key => {
+                const reasonId = REASON_TYPES[key].id;
+                const count = reasonCounts[reasonId];
+                const pct = reasonCounts.total === 0 ? 0 : (count / reasonCounts.total) * 100;
+                
+                const wrapper = document.getElementById(`reason-${reasonId}-wrapper`);
+                const bar = document.getElementById(`reason-bar-${reasonId}`);
+                const countEl = document.getElementById(`reason-count-${reasonId}`);
+                
+                if (wrapper) wrapper.style.display = count > 0 ? 'block' : 'none';
+                if (bar) bar.style.width = `${pct}%`;
+                if (countEl) countEl.textContent = count;
+            });
+        }
+
+        window.setCurrentTopic = async (index) => {
+            if (currentSessionId) {
+                const sessionRef = doc(db, "artifacts", appId, "public", "data", "sessions", currentSessionId);
+                try {
+                    await updateDoc(sessionRef, { currentTopicIndex: index, adminKey: currentAdminKey });
+                    window.switchTab('results');
+                } catch (e) { console.error("Aiheen vaihto epäonnistui:", e); }
+            }
+        };
+
+        // --- SOVELLUKSEN KÄYNNISTYS ---
+        async function main() {
+            let hasRouted = false;
+            onAuthStateChanged(auth, async (user) => {
+                if (user) {
+                    currentUserId = user.uid;
+                    if (!hasRouted) { hasRouted = true; await handleRouting(); }
+                } else {
+                    try {
+                        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) { await signInWithCustomToken(auth, __initial_auth_token); } 
+                        else { await signInAnonymously(auth); }
+                    } catch (e) { renderError("Autentikointi epäonnistui", "Yhteyttä palvelimeen ei saatu."); }
+                }
+            });
+            window.addEventListener('hashchange', () => { if (auth.currentUser) { handleRouting(); } });
+        }
+
+        main();
+    </script>
+</head>
+<body class="font-sans antialiased text-gray-900 bg-gray-50">
+    <main id="app-container">
+        <div class="flex justify-center items-center h-screen">
+            <div class="text-center">
+                <div class="w-12 h-12 border-4 border-cyan-500 border-dashed rounded-full animate-spin mx-auto"></div>
+                <p class="mt-4 text-lg text-gray-600">Ladataan sovellusta...</p>
+            </div>
+        </div>
+    </main>
+</body>
+</html>
